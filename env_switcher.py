@@ -486,32 +486,57 @@ class HostsManager(ConfigManager):
         2. 系统中已存在的冲突
         """
         conflicts = []
+        
+        # 处理空列表情况
+        if not entries:
+            return conflicts
+        
         current = self.get_current()
         
         # 构建hostname到IP的映射
         all_hostname_map: Dict[str, Set[str]] = {}
         
-        # 添加用户配置
-        for entry in current["user"]:
-            for hostname in entry.hostnames:
-                if hostname not in all_hostname_map:
-                    all_hostname_map[hostname] = set()
-                all_hostname_map[hostname].add(entry.ip)
-        
-        # 添加其他profile的配置
-        for entry in current["managed"]:
-            # 排除将要被替换的同profile条目
-            if entries and entry.profile == entries[0].profile:
+        # 添加用户配置（确保是列表）
+        user_entries = current.get("user", []) or []
+        for entry in user_entries:
+            if not entry or not hasattr(entry, 'hostnames') or not entry.hostnames:
                 continue
             for hostname in entry.hostnames:
+                if not hostname:
+                    continue
                 if hostname not in all_hostname_map:
                     all_hostname_map[hostname] = set()
-                all_hostname_map[hostname].add(entry.ip)
+                if entry.ip:
+                    all_hostname_map[hostname].add(entry.ip)
+        
+        # 添加其他profile的配置
+        managed_entries = current.get("managed", []) or []
+        target_profile = entries[0].profile if entries and entries[0].profile else None
+        
+        for entry in managed_entries:
+            if not entry:
+                continue
+            # 排除将要被替换的同profile条目
+            if target_profile and entry.profile == target_profile:
+                continue
+            if not hasattr(entry, 'hostnames') or not entry.hostnames:
+                continue
+            for hostname in entry.hostnames:
+                if not hostname:
+                    continue
+                if hostname not in all_hostname_map:
+                    all_hostname_map[hostname] = set()
+                if entry.ip:
+                    all_hostname_map[hostname].add(entry.ip)
         
         # 检查新条目
         for entry in entries:
+            if not entry or not entry.ip or not entry.hostnames:
+                continue
             new_ip = entry.ip
             for hostname in entry.hostnames:
+                if not hostname:
+                    continue
                 if hostname in all_hostname_map:
                     existing_ips = all_hostname_map[hostname]
                     if new_ip not in existing_ips:
@@ -563,11 +588,14 @@ class HostsManager(ConfigManager):
 # 环境变量管理器
 # ============================================================================
 
+SCRIPT_FILE = CONFIG_DIR / "env.sh"
+
 class EnvVarManager(ConfigManager):
     """环境变量管理器
     
-    通过输出export命令到stdout，供shell eval执行
-    格式: export KEY="value";
+    支持两种模式：
+    1. eval模式: 输出export命令到stdout，供shell eval执行
+    2. 脚本模式: 生成source脚本，用户只需运行一次
     """
     
     def __init__(self):
@@ -600,9 +628,16 @@ class EnvVarManager(ConfigManager):
         检查当前shell中已存在的不同值
         """
         conflicts = []
+        
+        # 处理空列表情况
+        if not env_vars:
+            return conflicts
+        
         current = self.get_current()
         
         for var in env_vars:
+            if not var or not var.key:
+                continue
             if var.key in current:
                 existing_value = current[var.key]
                 if existing_value != var.value:
@@ -633,6 +668,104 @@ class EnvVarManager(ConfigManager):
                 escaped_value = original.replace("'", "'\"'\"'")
                 commands.append(f"export {key}='{escaped_value}'")
         return "; ".join(commands) + ";" if commands else ""
+    
+    def generate_source_script(self, env_vars: List[EnvVar], keys_to_unset: Optional[List[str]] = None) -> Path:
+        """生成source脚本文件
+        
+        用户只需运行: source ~/.config/env-switcher/env.sh
+        
+        Args:
+            env_vars: 要设置的环境变量
+            keys_to_unset: 要unset的环境变量（从旧配置中）
+            
+        Returns:
+            脚本文件路径
+        """
+        # 确保配置目录存在
+        init_config_dir()
+        
+        lines = [
+            "#!/bin/bash",
+            "# 环境变量配置脚本",
+            f"# 生成时间: {datetime.now().isoformat()}",
+            "",
+            "# 清空/恢复之前的变量",
+        ]
+        
+        # 处理unset
+        if keys_to_unset:
+            for key in keys_to_unset:
+                original = self._original_values.get(key)
+                if original is None:
+                    lines.append(f"unset {key}")
+                else:
+                    escaped_value = original.replace("'", "'\"'\"'")
+                    lines.append(f"export {key}='{escaped_value}'")
+        else:
+            lines.append("# 没有需要unset的变量")
+        
+        lines.extend([
+            "",
+            "# 设置新的环境变量",
+        ])
+        
+        # 处理set
+        if env_vars:
+            for var in env_vars:
+                escaped_value = var.value.replace("'", "'\"'\"'")
+                lines.append(f"export {var.key}='{escaped_value}'")
+        else:
+            lines.append("# 没有需要设置的变量")
+        
+        lines.extend([
+            "",
+            "# 提示信息",
+            "echo '环境变量已加载'",
+        ])
+        
+        content = "\n".join(lines) + "\n"
+        SCRIPT_FILE.write_text(content)
+        SCRIPT_FILE.chmod(0o755)
+        
+        return SCRIPT_FILE
+    
+    def generate_clear_script(self, keys_to_unset: List[str]) -> Path:
+        """生成清空环境变量的脚本
+        
+        Args:
+            keys_to_unset: 要unset的环境变量
+            
+        Returns:
+            脚本文件路径
+        """
+        init_config_dir()
+        
+        lines = [
+            "#!/bin/bash",
+            "# 清空环境变量脚本",
+            f"# 生成时间: {datetime.now().isoformat()}",
+            "",
+            "# 恢复/清空变量",
+        ]
+        
+        for key in keys_to_unset:
+            original = self._original_values.get(key)
+            if original is None:
+                lines.append(f"unset {key}")
+            else:
+                escaped_value = original.replace("'", "'\"'\"'")
+                lines.append(f"export {key}='{escaped_value}'")
+        
+        lines.extend([
+            "",
+            "echo '环境变量已清空/恢复'",
+        ])
+        
+        content = "\n".join(lines) + "\n"
+        SCRIPT_FILE.write_text(content)
+        SCRIPT_FILE.chmod(0o755)
+        
+        return SCRIPT_FILE
 
 
 # ============================================================================
@@ -768,15 +901,24 @@ class PfctlManager(PortForwardManager):
     def get_conflicts(self, forwards: List[PortForward]) -> List[str]:
         """检查端口转发冲突"""
         conflicts = []
+        
+        # 处理空列表情况
+        if not forwards:
+            return conflicts
+        
         current = self.get_current()
         
         # 构建映射: (protocol, from_port) -> (to_ip, to_port)
         current_map: Dict[Tuple[str, int], Tuple[str, int]] = {}
         for fw in current:
+            if not fw or not fw.protocol or not fw.from_port:
+                continue
             key = (fw.protocol, fw.from_port)
             current_map[key] = (fw.to_ip, fw.to_port)
         
         for fw in forwards:
+            if not fw or not fw.protocol or not fw.from_port:
+                continue
             key = (fw.protocol, fw.from_port)
             if key in current_map:
                 old_target = current_map[key]
@@ -1193,18 +1335,50 @@ class BackupManager:
         
         save_state(state)
     
-    def restore_backup(self, backup: BackupEntry):
-        """从备份恢复"""
+    def restore_backup(self, backup: BackupEntry) -> Tuple[List[HostsEntry], List[PortForward], List[EnvVar]]:
+        """从备份恢复
+        
+        Args:
+            backup: 备份条目
+            
+        Returns:
+            Tuple of (恢复的hosts条目, 恢复的端口转发规则, 恢复的环境变量)
+        """
+        restored_hosts = []
+        restored_pf = []
+        restored_env = []
+        
         # 恢复hosts
         if backup.hosts_entries:
             entries = [HostsEntry(**h) for h in backup.hosts_entries]
             self.hosts_manager.restore_entries(entries)
+            restored_hosts = entries
+            print(f"  已恢复 {len(entries)} 条hosts配置")
         
         # 恢复端口转发
         if backup.port_forwards and self.pf_manager:
-            forwards = [PortForward(**p) for p in backup.port_forwards]
-            # 这里需要事务支持，简化处理
-            pass
+            try:
+                forwards = [PortForward(**p) for p in backup.port_forwards]
+                # 创建一个临时事务用于恢复
+                class DummyTransaction:
+                    def __init__(self):
+                        self._rollback_actions = []
+                    def add_rollback(self, desc, action, order=0):
+                        pass
+                
+                dummy_tx = DummyTransaction()
+                self.pf_manager.apply(forwards, dummy_tx)
+                restored_pf = forwards
+                print(f"  已恢复 {len(forwards)} 条端口转发规则")
+            except Exception as e:
+                print(f"  警告: 恢复端口转发规则失败: {e}")
+        
+        # 恢复环境变量（生成export命令）
+        if backup.env_vars:
+            restored_env = [EnvVar(**e) for e in backup.env_vars]
+            print(f"  已恢复 {len(restored_env)} 个环境变量配置")
+        
+        return restored_hosts, restored_pf, restored_env
 
 
 # ============================================================================
@@ -1214,12 +1388,14 @@ class BackupManager:
 class EnvSwitcher:
     """环境切换器"""
     
-    def __init__(self, eval_mode: bool = False):
+    def __init__(self, eval_mode: bool = False, script_mode: bool = False):
         """
         Args:
             eval_mode: 是否为eval模式（输出export命令到stdout）
+            script_mode: 是否为script模式（生成source脚本文件）
         """
         self.eval_mode = eval_mode
+        self.script_mode = script_mode
         self.hosts_manager = HostsManager()
         self.env_manager = EnvVarManager()
         self.backup_manager = BackupManager()
@@ -1403,7 +1579,7 @@ class EnvSwitcher:
                         self.env_manager._original_values[key] = os.environ.get(key)
                 unset_cmd = self.env_manager.generate_unset_commands(env_vars_to_unset)
             
-            # 输出eval命令（如果是eval模式）
+            # 输出eval命令或生成source脚本
             full_env_cmd = ""
             if unset_cmd:
                 full_env_cmd += unset_cmd + " "
@@ -1412,9 +1588,19 @@ class EnvSwitcher:
             
             if self.eval_mode and full_env_cmd:
                 self._output_eval(full_env_cmd)
+            elif self.script_mode:
+                # 生成source脚本
+                script_path = self.env_manager.generate_source_script(
+                    profile.env_vars,
+                    env_vars_to_unset or None
+                )
+                print(f"\n✓ 环境变量脚本已生成: {script_path}")
+                print("  请运行以下命令加载环境变量:")
+                print(f"    source {script_path}")
             elif full_env_cmd and not self.eval_mode:
-                print("\n提示: 要使环境变量在当前shell生效，请运行:")
-                print(f"  eval \"$(python3 env-switcher apply {profile_name} --eval)\"")
+                print("\n提示: 要使环境变量在当前shell生效，请选择以下方式之一:")
+                print(f"  方式1 (eval模式): eval \"$(python3 env-switcher apply {profile_name} --eval)\"")
+                print(f"  方式2 (脚本模式): python3 env-switcher apply {profile_name} --script && source ~/.config/env-switcher/env.sh")
             
             # 更新状态
             state["current_profile"] = profile_name
@@ -1480,9 +1666,16 @@ class EnvSwitcher:
             
             if self.eval_mode and unset_cmd:
                 self._output_eval(unset_cmd)
+            elif self.script_mode:
+                # 生成清空脚本
+                script_path = self.env_manager.generate_clear_script(env_keys)
+                print(f"\n✓ 环境变量清空脚本已生成: {script_path}")
+                print("  请运行以下命令恢复环境变量:")
+                print(f"    source {script_path}")
             elif unset_cmd:
-                print("\n提示: 要unset环境变量，请运行:")
-                print(f"  eval \"$(python3 env-switcher rollback --eval)\"")
+                print("\n提示: 要恢复/清空环境变量，请选择以下方式之一:")
+                print(f"  方式1 (eval模式): eval \"$(python3 env-switcher rollback --eval)\"")
+                print(f"  方式2 (脚本模式): python3 env-switcher rollback --script && source ~/.config/env-switcher/env.sh")
             
             # 更新状态
             state["current_profile"] = None
@@ -1597,14 +1790,96 @@ class EnvSwitcher:
         print("  - web-dev: Web开发环境")
         print("  - api-test: API测试环境")
         print("  - prod-sim: 生产环境模拟")
+    
+    def clean_all(self, force: bool = False) -> bool:
+        """清理所有配置（危险操作）
+        
+        此操作会:
+        1. 移除当前活动profile的hosts条目
+        2. 清空端口转发规则
+        3. 删除所有配置档案
+        4. 删除状态文件
+        5. 删除备份历史
+        6. 删除环境变量脚本
+        
+        Args:
+            force: 是否强制清理（不询问确认）
+            
+        Returns:
+            是否成功清理
+        """
+        # 获取当前状态
+        state = get_state()
+        current_profile = state.get("current_profile")
+        
+        # 确认操作
+        if not force:
+            print("=" * 60)
+            print("警告: 此操作将删除所有配置档案和状态！")
+            print("=" * 60)
+            if current_profile:
+                print(f"当前活动配置: {current_profile}")
+            print(f"配置目录: {CONFIG_DIR}")
+            print()
+            
+            response = input("确定要继续吗？输入 'yes' 确认: ").strip().lower()
+            if response != "yes":
+                print("操作已取消")
+                return False
+        
+        print("\n[清理开始]")
+        
+        # 创建事务
+        transaction = Transaction("清理所有配置")
+        
+        try:
+            # 1. 移除当前profile的hosts条目
+            if current_profile:
+                with transaction.step(f"移除 {current_profile} 的hosts条目"):
+                    self.hosts_manager.remove_profile_entries(current_profile)
+                print(f"  ✓ 已移除hosts条目")
+            
+            # 2. 清空端口转发
+            if self.pf_manager:
+                with transaction.step("清空端口转发规则"):
+                    self.pf_manager.apply([], transaction)
+                print(f"  ✓ 已清空端口转发规则")
+            
+            # 3. 删除配置目录（危险操作）
+            print("  正在删除配置目录...")
+            if CONFIG_DIR.exists():
+                shutil.rmtree(CONFIG_DIR)
+            
+            transaction.state = TransactionState.COMMITTED
+            print("\n✓ 清理完成！所有配置已删除")
+            print(f"  已删除: {CONFIG_DIR}")
+            return True
+            
+        except Exception as e:
+            print(f"\n✗ 清理过程中出错: {e}")
+            return False
 
 
 # ============================================================================
 # 命令行界面
 # ============================================================================
 
+def check_platform_support():
+    """检查平台支持"""
+    os_type = detect_os()
+    if os_type == "windows":
+        print("错误: 抱歉，Windows平台当前不支持此工具")
+        print("原因: 端口转发配置(netsh)和hosts路径与Unix系统不同")
+        print("建议: 在Windows上可以使用WSL来运行此工具")
+        sys.exit(1)
+    return os_type
+
+
 def main():
     """主函数"""
+    # 检查平台支持
+    check_platform_support()
+    
     init_config_dir()
     
     parser = argparse.ArgumentParser(
@@ -1612,19 +1887,26 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 重要提示:
-  环境变量需要通过 eval 方式才能在当前shell生效:
-    eval "$(python3 env-switcher apply <profile> --eval)"
-    eval "$(python3 env-switcher rollback --eval)"
+  环境变量有两种加载方式:
+    方式1 (eval模式，推荐):
+      eval "$(python3 env_switcher apply <profile> --eval)"
+      eval "$(python3 env_switcher rollback --eval)"
+    
+    方式2 (脚本模式):
+      python3 env_switcher apply <profile> --script
+      source ~/.config/env-switcher/env.sh
 
 示例用法:
   env-switcher list                    # 列出所有配置档案
   env-switcher show web-dev            # 显示配置档案详情
-  env-switcher apply web-dev           # 应用配置（环境变量需要手动source）
+  env-switcher apply web-dev           # 应用配置（环境变量需手动加载）
   eval "$(env-switcher apply web-dev --eval)"  # 应用配置并自动注入环境变量
   env-switcher apply web-dev --force   # 强制应用（忽略冲突）
-  eval "$(env-switcher rollback --eval)"       # 回切并自动unset环境变量
+  env-switcher apply web-dev --script  # 生成source脚本
+  env-switcher rollback --eval         # 回切并自动unset环境变量
   env-switcher status                  # 显示当前状态
   env-switcher init-samples            # 创建示例配置档案
+  env-switcher clean                   # 清理所有配置（危险操作）
         """
     )
     
@@ -1638,12 +1920,28 @@ def main():
         help="eval模式：输出export命令到stdout，供shell eval执行"
     )
     
+    # 通用参数：script模式
+    parser.add_argument(
+        "--script", "-s",
+        action="store_true",
+        dest="script_mode",
+        help="script模式：生成source脚本文件，用户只需source一次"
+    )
+    
     # list 命令
     subparsers.add_parser("list", help="列出所有配置档案")
     
     # show 命令
     show_parser = subparsers.add_parser("show", help="显示配置档案详情")
     show_parser.add_argument("profile", help="配置档案名称")
+    
+    # clean 命令
+    clean_parser = subparsers.add_parser("clean", help="清理所有配置（危险操作）")
+    clean_parser.add_argument(
+        "--force", "-f",
+        action="store_true",
+        help="强制清理，不询问确认"
+    )
     
     # apply 命令
     apply_parser = subparsers.add_parser("apply", help="应用配置档案")
@@ -1679,7 +1977,8 @@ def main():
     
     # 创建切换器实例
     eval_mode = getattr(args, 'eval_mode', False)
-    switcher = EnvSwitcher(eval_mode=eval_mode)
+    script_mode = getattr(args, 'script_mode', False)
+    switcher = EnvSwitcher(eval_mode=eval_mode, script_mode=script_mode)
     
     if args.command == "list":
         profiles = switcher.list_profiles()
@@ -1710,6 +2009,9 @@ def main():
     
     elif args.command == "init-samples":
         switcher.create_sample_profiles()
+    
+    elif args.command == "clean":
+        switcher.clean_all(force=getattr(args, 'force', False))
     
     else:
         parser.print_help()
