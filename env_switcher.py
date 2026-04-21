@@ -367,25 +367,56 @@ class HostsManager(ConfigManager):
     
     def _read_hosts(self) -> List[str]:
         """读取hosts文件所有行"""
-        with open(HOSTS_FILE, "r") as f:
-            return f.readlines()
+        try:
+            with open(HOSTS_FILE, "r") as f:
+                return f.readlines()
+        except PermissionError:
+            raise PermissionError(
+                f"权限不足，无法读取hosts文件 ({HOSTS_FILE})。\n"
+                f"  建议使用 sudo 运行此命令。\n"
+                f"  命令示例: sudo python3 env_switcher.py apply web-dev"
+            )
+        except FileNotFoundError:
+            raise FileNotFoundError(f"hosts文件不存在: {HOSTS_FILE}")
     
     def _write_hosts(self, lines: List[str]):
         """写入hosts文件（需要sudo）"""
         content = "".join(lines)
         temp_file = Path("/tmp/env_switcher_hosts.tmp")
-        with open(temp_file, "w") as f:
-            f.write(content)
         
-        if os.geteuid() != 0:
-            run_command(["cp", str(temp_file), str(HOSTS_FILE)], sudo=True, check=True)
-        else:
-            shutil.copy2(temp_file, HOSTS_FILE)
+        try:
+            with open(temp_file, "w") as f:
+                f.write(content)
+        except Exception as e:
+            raise RuntimeError(f"无法写入临时文件: {e}")
         
-        temp_file.unlink()
+        try:
+            if os.geteuid() != 0:
+                ret, _, stderr = run_command(
+                    ["cp", str(temp_file), str(HOSTS_FILE)],
+                    sudo=True, check=False
+                )
+                if ret != 0:
+                    if "Permission denied" in stderr:
+                        raise PermissionError(
+                            f"权限不足，无法写入hosts文件 ({HOSTS_FILE})。\n"
+                            f"  建议使用 sudo 运行此命令。\n"
+                            f"  命令示例: sudo python3 env_switcher.py apply web-dev"
+                        )
+                    else:
+                        raise RuntimeError(f"写入hosts文件失败: {stderr}")
+            else:
+                shutil.copy2(temp_file, HOSTS_FILE)
+        finally:
+            if temp_file.exists():
+                temp_file.unlink()
     
-    def get_current(self) -> Dict[str, List[HostsEntry]]:
+    def get_current(self, raise_on_permission_error: bool = True) -> Dict[str, List[HostsEntry]]:
         """获取当前所有hosts条目
+        
+        Args:
+            raise_on_permission_error: 如果为True，权限不足时抛出异常
+                                        如果为False，权限不足时返回空数据并给出警告
         
         Returns:
             {
@@ -393,19 +424,27 @@ class HostsManager(ConfigManager):
                 "user": [...],      # 用户手动配置的条目
             }
         """
-        lines = self._read_hosts()
-        managed = []
-        user = []
-        
-        for line in lines:
-            entry = HostsEntry.from_line(line)
-            if entry:
-                if entry.profile:
-                    managed.append(entry)
-                else:
-                    user.append(entry)
-        
-        return {"managed": managed, "user": user}
+        try:
+            lines = self._read_hosts()
+            managed = []
+            user = []
+            
+            for line in lines:
+                entry = HostsEntry.from_line(line)
+                if entry:
+                    if entry.profile:
+                        managed.append(entry)
+                    else:
+                        user.append(entry)
+            
+            return {"managed": managed, "user": user}
+        except PermissionError as e:
+            if raise_on_permission_error:
+                raise
+            else:
+                print("  ⚠ 权限不足，无法读取hosts文件")
+                print("    冲突检测可能不准确。建议使用 sudo 运行此命令。")
+                return {"managed": [], "user": []}
     
     def get_managed_by_profile(self, profile_name: str) -> List[HostsEntry]:
         """获取指定profile管理的条目"""
@@ -484,6 +523,8 @@ class HostsManager(ConfigManager):
         检查:
         1. 相同hostname映射到不同IP（包括用户手动配置的）
         2. 系统中已存在的冲突
+        
+        注意: 权限不足时会给出警告，但不会抛出异常
         """
         conflicts = []
         
@@ -491,7 +532,9 @@ class HostsManager(ConfigManager):
         if not entries:
             return conflicts
         
-        current = self.get_current()
+        # 使用 raise_on_permission_error=False，这样权限不足时会给出警告但不会崩溃
+        # 冲突检测可能不准确，但至少不会让整个应用崩溃
+        current = self.get_current(raise_on_permission_error=False)
         
         # 构建hostname到IP的映射
         all_hostname_map: Dict[str, Set[str]] = {}
@@ -781,8 +824,30 @@ class PortForwardManager(ConfigManager, ABC):
         pass
     
     @abstractmethod
-    def get_current(self) -> List[PortForward]:
-        """获取当前端口转发规则"""
+    def get_current(self, raise_on_permission_error: bool = False) -> List[PortForward]:
+        """获取当前端口转发规则
+        
+        Args:
+            raise_on_permission_error: 如果为True，权限不足时抛出异常
+                                        如果为False，权限不足时返回空列表并给出警告
+        
+        Returns:
+            端口转发规则列表
+        """
+        pass
+    
+    @abstractmethod
+    def cleanup(self) -> bool:
+        """彻底清理所有规则（用于clean命令）
+        
+        包括:
+        - 清空所有规则
+        - 删除自定义链/表/anchor
+        - 恢复系统原始状态
+        
+        Returns:
+            是否清理成功
+        """
         pass
 
 
@@ -794,15 +859,41 @@ class PfctlManager(PortForwardManager):
     def is_available(self) -> bool:
         return detect_os() == "macos"
     
-    def get_current(self) -> List[PortForward]:
-        """获取当前规则"""
+    def get_current(self, raise_on_permission_error: bool = False) -> List[PortForward]:
+        """获取当前规则
+        
+        Args:
+            raise_on_permission_error: 如果为True，权限不足时抛出异常
+                                        如果为False，权限不足时返回空列表并给出警告
+        """
         try:
-            _, stdout, _ = run_command(
+            ret, stdout, stderr = run_command(
                 ["pfctl", "-s", "nat", "-a", self.ANCHOR],
                 sudo=True, check=False
             )
+            
+            # 检查权限错误
+            if ret != 0:
+                if "Permission denied" in stderr or "you must be root" in stderr.lower():
+                    if raise_on_permission_error:
+                        raise PermissionError(
+                            "权限不足，无法读取pfctl端口转发规则。\n"
+                            "  建议使用 sudo 运行此命令。\n"
+                            "  命令示例: sudo python3 env_switcher.py apply web-dev"
+                        )
+                    else:
+                        # 返回空列表，但给出警告
+                        print("  ⚠ 权限不足，无法读取pfctl端口转发规则")
+                        print("    冲突检测可能不准确。建议使用 sudo 运行此命令。")
+                        return []
+            
             return self._parse_rules(stdout)
-        except Exception:
+        except PermissionError:
+            # 重新抛出权限错误
+            raise
+        except Exception as e:
+            if raise_on_permission_error:
+                raise
             return []
     
     def _parse_rules(self, output: str) -> List[PortForward]:
@@ -931,6 +1022,29 @@ class PfctlManager(PortForwardManager):
                     )
         
         return conflicts
+    
+    def cleanup(self) -> bool:
+        """彻底清理pfctl anchor
+        
+        1. 清空anchor中的所有规则
+        2. 删除anchor
+        """
+        try:
+            # 1. 清空anchor规则
+            run_command(
+                ["pfctl", "-F", "nat", "-a", self.ANCHOR],
+                sudo=True, check=False
+            )
+            
+            # 2. 尝试删除anchor（某些pf版本不支持，但不报错）
+            run_command(
+                ["pfctl", "-X", self.ANCHOR],
+                sudo=True, check=False
+            )
+            
+            return True
+        except Exception:
+            return False
 
 
 class IptablesManager(PortForwardManager):
@@ -945,15 +1059,40 @@ class IptablesManager(PortForwardManager):
         ret, _, _ = run_command(["iptables", "--version"], check=False)
         return ret == 0
     
-    def get_current(self) -> List[PortForward]:
-        """获取当前规则"""
+    def get_current(self, raise_on_permission_error: bool = False) -> List[PortForward]:
+        """获取当前规则
+        
+        Args:
+            raise_on_permission_error: 如果为True，权限不足时抛出异常
+                                        如果为False，权限不足时返回空列表并给出警告
+        """
         try:
-            _, stdout, _ = run_command(
+            ret, stdout, stderr = run_command(
                 ["iptables", "-t", "nat", "-L", self.CHAIN, "-n", "-v"],
                 sudo=True, check=False
             )
+            
+            # 检查权限错误
+            if ret != 0:
+                if "Permission denied" in stderr or "you must be root" in stderr.lower():
+                    if raise_on_permission_error:
+                        raise PermissionError(
+                            "权限不足，无法读取iptables端口转发规则。\n"
+                            "  建议使用 sudo 运行此命令。\n"
+                            "  命令示例: sudo python3 env_switcher.py apply web-dev"
+                        )
+                    else:
+                        # 返回空列表，但给出警告
+                        print("  ⚠ 权限不足，无法读取iptables端口转发规则")
+                        print("    冲突检测可能不准确。建议使用 sudo 运行此命令。")
+                        return []
+            
             return self._parse_rules(stdout)
-        except Exception:
+        except PermissionError:
+            raise
+        except Exception as e:
+            if raise_on_permission_error:
+                raise
             return []
     
     def _parse_rules(self, output: str) -> List[PortForward]:
@@ -1062,6 +1201,48 @@ class IptablesManager(PortForwardManager):
             ]
             run_command(rule, sudo=True, check=True)
     
+    def cleanup(self) -> bool:
+        """彻底清理iptables链
+        
+        1. 清空链中的所有规则
+        2. 从PREROUTING移除引用
+        3. 删除自定义链
+        """
+        try:
+            # 1. 清空链规则
+            run_command(
+                ["iptables", "-t", "nat", "-F", self.CHAIN],
+                sudo=True, check=False
+            )
+            
+            # 2. 从PREROUTING移除引用（先检查是否存在）
+            ret, _, _ = run_command(
+                ["iptables", "-t", "nat", "-C", "PREROUTING", "-j", self.CHAIN],
+                sudo=True, check=False
+            )
+            if ret == 0:
+                # 存在则删除
+                run_command(
+                    ["iptables", "-t", "nat", "-D", "PREROUTING", "-j", self.CHAIN],
+                    sudo=True, check=False
+                )
+            
+            # 3. 删除自定义链（先检查是否存在）
+            ret, _, _ = run_command(
+                ["iptables", "-t", "nat", "-L", self.CHAIN],
+                sudo=True, check=False
+            )
+            if ret == 0:
+                # 存在则删除
+                run_command(
+                    ["iptables", "-t", "nat", "-X", self.CHAIN],
+                    sudo=True, check=False
+                )
+            
+            return True
+        except Exception:
+            return False
+    
     def get_conflicts(self, forwards: List[PortForward]) -> List[str]:
         """检查端口转发冲突"""
         conflicts = []
@@ -1099,15 +1280,40 @@ class NftablesManager(PortForwardManager):
         ret, _, _ = run_command(["nft", "--version"], check=False)
         return ret == 0
     
-    def get_current(self) -> List[PortForward]:
-        """获取当前规则"""
+    def get_current(self, raise_on_permission_error: bool = False) -> List[PortForward]:
+        """获取当前规则
+        
+        Args:
+            raise_on_permission_error: 如果为True，权限不足时抛出异常
+                                        如果为False，权限不足时返回空列表并给出警告
+        """
         try:
-            _, stdout, _ = run_command(
+            ret, stdout, stderr = run_command(
                 ["nft", "list", "table", "ip", self.TABLE],
                 sudo=True, check=False
             )
+            
+            # 检查权限错误
+            if ret != 0:
+                if "Permission denied" in stderr or "you must be root" in stderr.lower():
+                    if raise_on_permission_error:
+                        raise PermissionError(
+                            "权限不足，无法读取nftables端口转发规则。\n"
+                            "  建议使用 sudo 运行此命令。\n"
+                            "  命令示例: sudo python3 env_switcher.py apply web-dev"
+                        )
+                    else:
+                        # 返回空列表，但给出警告
+                        print("  ⚠ 权限不足，无法读取nftables端口转发规则")
+                        print("    冲突检测可能不准确。建议使用 sudo 运行此命令。")
+                        return []
+            
             return self._parse_rules(stdout)
-        except Exception:
+        except PermissionError:
+            raise
+        except Exception as e:
+            if raise_on_permission_error:
+                raise
             return []
     
     def _parse_rules(self, output: str) -> List[PortForward]:
@@ -1221,6 +1427,29 @@ class NftablesManager(PortForwardManager):
                     )
         
         return conflicts
+    
+    def cleanup(self) -> bool:
+        """彻底清理nftables表
+        
+        1. 清空表中的所有规则
+        2. 删除整个表
+        """
+        try:
+            # 检查表是否存在
+            ret, _, _ = run_command(
+                ["nft", "list", "table", "ip", self.TABLE],
+                sudo=True, check=False
+            )
+            if ret == 0:
+                # 存在则删除整个表（这会同时删除所有链和规则）
+                run_command(
+                    ["nft", "delete", "table", "ip", self.TABLE],
+                    sudo=True, check=False
+                )
+            
+            return True
+        except Exception:
+            return False
 
 
 def get_port_forward_manager() -> PortForwardManager:
@@ -1336,7 +1565,7 @@ class BackupManager:
         save_state(state)
     
     def restore_backup(self, backup: BackupEntry) -> Tuple[List[HostsEntry], List[PortForward], List[EnvVar]]:
-        """从备份恢复
+        """从备份恢复（完整的事务性恢复）
         
         Args:
             backup: 备份条目
@@ -1348,37 +1577,90 @@ class BackupManager:
         restored_pf = []
         restored_env = []
         
-        # 恢复hosts
-        if backup.hosts_entries:
-            entries = [HostsEntry(**h) for h in backup.hosts_entries]
-            self.hosts_manager.restore_entries(entries)
-            restored_hosts = entries
-            print(f"  已恢复 {len(entries)} 条hosts配置")
+        # 创建事务用于恢复
+        transaction = Transaction(f"恢复备份: {backup.profile_name or 'unknown'}")
         
-        # 恢复端口转发
-        if backup.port_forwards and self.pf_manager:
-            try:
-                forwards = [PortForward(**p) for p in backup.port_forwards]
-                # 创建一个临时事务用于恢复
-                class DummyTransaction:
-                    def __init__(self):
-                        self._rollback_actions = []
-                    def add_rollback(self, desc, action, order=0):
-                        pass
-                
-                dummy_tx = DummyTransaction()
-                self.pf_manager.apply(forwards, dummy_tx)
-                restored_pf = forwards
-                print(f"  已恢复 {len(forwards)} 条端口转发规则")
-            except Exception as e:
-                print(f"  警告: 恢复端口转发规则失败: {e}")
-        
-        # 恢复环境变量（生成export命令）
-        if backup.env_vars:
-            restored_env = [EnvVar(**e) for e in backup.env_vars]
-            print(f"  已恢复 {len(restored_env)} 个环境变量配置")
-        
-        return restored_hosts, restored_pf, restored_env
+        try:
+            # ====================================================================
+            # 阶段1: 恢复hosts
+            # ====================================================================
+            if backup.hosts_entries:
+                with transaction.step("恢复hosts条目"):
+                    entries = [HostsEntry(**h) for h in backup.hosts_entries]
+                    
+                    # 注册回滚：移除刚恢复的条目
+                    def rollback_hosts(entries_to_remove=entries):
+                        # 移除带有当前profile标记的条目
+                        for entry in entries_to_remove:
+                            if entry.profile:
+                                self.hosts_manager.remove_profile_entries(entry.profile)
+                    
+                    transaction.add_rollback("移除恢复的hosts条目", rollback_hosts)
+                    
+                    # 执行恢复
+                    self.hosts_manager.restore_entries(entries)
+                    restored_hosts = entries
+                    print(f"  已恢复 {len(entries)} 条hosts配置")
+            
+            # ====================================================================
+            # 阶段2: 恢复端口转发（完整事务支持）
+            # ====================================================================
+            if backup.port_forwards and self.pf_manager:
+                with transaction.step("恢复端口转发规则"):
+                    forwards = [PortForward(**p) for p in backup.port_forwards]
+                    
+                    # 先验证权限
+                    try:
+                        self.pf_manager.validate(forwards, transaction)
+                    except PermissionError as e:
+                        print(f"  ⚠ 恢复端口转发时权限不足")
+                        print(f"    建议使用 sudo 运行: sudo python3 env-swithcer rollback")
+                        print(f"    错误详情: {e}")
+                        raise
+                    except Exception as e:
+                        print(f"  ⚠ 验证端口转发规则时出错: {e}")
+                        raise
+                    
+                    # 应用规则（这会自动注册回滚）
+                    self.pf_manager.apply(forwards, transaction)
+                    restored_pf = forwards
+                    print(f"  已恢复 {len(forwards)} 条端口转发规则")
+            elif backup.port_forwards and not self.pf_manager:
+                print(f"  ⚠ 端口转发管理器不可用，跳过端口转发恢复")
+            
+            # ====================================================================
+            # 阶段3: 提交
+            # ====================================================================
+            transaction.state = TransactionState.COMMITTED
+            
+            # 恢复环境变量（生成export命令，仅记录）
+            if backup.env_vars:
+                restored_env = [EnvVar(**e) for e in backup.env_vars]
+                print(f"  已记录 {len(restored_env)} 个环境变量配置（需要手动或通过eval加载）")
+            
+            return restored_hosts, restored_pf, restored_env
+            
+        except PermissionError as e:
+            print(f"\n✗ 权限不足，恢复失败")
+            print(f"  建议: 使用 sudo 运行此命令")
+            print(f"  详情: {e}")
+            
+            # 执行回滚
+            if transaction.state != TransactionState.COMMITTED:
+                print(f"\n正在回滚已执行的操作...")
+                transaction._rollback()
+            
+            return restored_hosts, restored_pf, restored_env
+            
+        except Exception as e:
+            print(f"\n✗ 恢复失败: {e}")
+            
+            # 执行回滚
+            if transaction.state != TransactionState.COMMITTED:
+                print(f"\n正在回滚已执行的操作...")
+                transaction._rollback()
+            
+            return restored_hosts, restored_pf, restored_env
 
 
 # ============================================================================
@@ -1796,7 +2078,7 @@ class EnvSwitcher:
         
         此操作会:
         1. 移除当前活动profile的hosts条目
-        2. 清空端口转发规则
+        2. 彻底清理端口转发规则（删除iptables链/nftables表/pf anchor）
         3. 删除所有配置档案
         4. 删除状态文件
         5. 删除备份历史
@@ -1829,30 +2111,53 @@ class EnvSwitcher:
         
         print("\n[清理开始]")
         
-        # 创建事务
-        transaction = Transaction("清理所有配置")
-        
         try:
             # 1. 移除当前profile的hosts条目
             if current_profile:
-                with transaction.step(f"移除 {current_profile} 的hosts条目"):
+                try:
                     self.hosts_manager.remove_profile_entries(current_profile)
-                print(f"  ✓ 已移除hosts条目")
+                    print(f"  ✓ 已移除hosts条目")
+                except PermissionError as e:
+                    print(f"  ⚠ 移除hosts条目时权限不足: {e}")
+                    print(f"    建议使用 sudo 运行: sudo python3 env_switcher clean")
+                except Exception as e:
+                    print(f"  ⚠ 移除hosts条目时出错: {e}")
             
-            # 2. 清空端口转发
+            # 2. 彻底清理端口转发（调用cleanup方法，删除链/表/anchor）
             if self.pf_manager:
-                with transaction.step("清空端口转发规则"):
-                    self.pf_manager.apply([], transaction)
-                print(f"  ✓ 已清空端口转发规则")
+                try:
+                    # 先尝试用cleanup方法彻底清理
+                    manager_name = type(self.pf_manager).__name__
+                    print(f"  正在清理端口转发 ({manager_name})...")
+                    success = self.pf_manager.cleanup()
+                    if success:
+                        print(f"  ✓ 已清理端口转发规则")
+                    else:
+                        print(f"  ⚠ 清理端口转发时出现问题（可能规则已不存在）")
+                except PermissionError as e:
+                    print(f"  ⚠ 清理端口转发时权限不足: {e}")
+                    print(f"    建议使用 sudo 运行: sudo python3 env_switcher clean")
+                except Exception as e:
+                    print(f"  ⚠ 清理端口转发时出错: {e}")
             
             # 3. 删除配置目录（危险操作）
             print("  正在删除配置目录...")
             if CONFIG_DIR.exists():
-                shutil.rmtree(CONFIG_DIR)
+                try:
+                    shutil.rmtree(CONFIG_DIR)
+                    print(f"  ✓ 已删除配置目录")
+                except Exception as e:
+                    print(f"  ⚠ 删除配置目录时出错: {e}")
             
-            transaction.state = TransactionState.COMMITTED
-            print("\n✓ 清理完成！所有配置已删除")
+            print("\n✓ 清理完成！")
             print(f"  已删除: {CONFIG_DIR}")
+            print("\n提示: 如果端口转发规则未完全清理，可能需要手动检查:")
+            if detect_os() == "macos":
+                print("  - pfctl: sudo pfctl -s nat -a env-switcher")
+            else:
+                print("  - iptables: sudo iptables -t nat -L ENV_SWITCHER")
+                print("  - nftables: sudo nft list table ip env_switcher")
+            
             return True
             
         except Exception as e:
